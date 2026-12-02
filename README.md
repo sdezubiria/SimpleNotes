@@ -9,6 +9,10 @@
   One window, one note at a time. Swipe to the next one.
 </p>
 
+<p align="center">
+  <img src="docs/screenshot.png" width="720" alt="SimpleNotes showing a note with headings, checkboxes, a numbered list, a quote, a divider, a link and inline styles">
+</p>
+
 ---
 
 No sidebar, no toolbar, no title bar clutter. Just text. The markdown styles itself as you type and the symbols get out of the way, like in Notion. Every note is a plain `.md` file on your disk.
@@ -20,7 +24,7 @@ No sidebar, no toolbar, no title bar clutter. Just text. The markdown styles its
 - **`/` commands.** Type `/` for a Notion-style menu: headings, to-dos, lists, quote, code block, divider, date, time and more. Keep typing to filter it.
 - **Swipe between notes.** Two-finger swipe on the trackpad or Magic Mouse. The gesture starts the transition right away, and quick swipes in a row work.
 - **Infinite notebook.** Moving past the last note gives you a fresh empty one.
-- **Plain files.** Notes live in `~/Library/Application Support/SimpleNotes/` as `.md` files. Back them up, sync them, grep them.
+- **Plain files.** Notes live in `~/Library/Application Support/SimpleNotes/` as `.md` files. Back them up, sync them, grep them. Set `SIMPLENOTES_DIR` to use another folder.
 - **Global hotkey.** ⌃⌥Space brings SimpleNotes forward from anywhere.
 - **Float on top** for keeping a note visible while you work.
 - One Swift file, no dependencies, about 1 MB.

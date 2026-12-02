@@ -8,8 +8,12 @@ final class Store {
     private(set) var files: [URL] = []
 
     init() {
-        dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("SimpleNotes", isDirectory: true)
+        if let custom = ProcessInfo.processInfo.environment["SIMPLENOTES_DIR"], !custom.isEmpty {
+            dir = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+        } else {
+            dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("SimpleNotes", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         reload()
     }
