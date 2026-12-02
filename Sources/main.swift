@@ -105,6 +105,7 @@ final class Highlighter: NSObject, NSTextStorageDelegate {
             }
             self.styleLine(ts, line as NSString, at: r.location)
         }
+        ts.fixAttributes(in: full)      // font fallback (emoji etc.) for text styled after the system's own fix-up
     }
 
     private func styleLine(_ ts: NSTextStorage, _ line: NSString, at base: Int) {
@@ -296,6 +297,77 @@ final class NoteTextView: NSTextView {
     }
 }
 
+// MARK: - Emoji ( :shortcode )
+
+/// Every emoji the system knows, named by its Unicode name ("grinning face" -> grinning_face),
+/// plus the common short names people type in Slack / GitHub / Notion.
+enum Emoji {
+    struct Entry { let char: String; let name: String; let words: [String] }
+
+    static let aliases: [(String, String)] = [
+        ("smile", "😄"), ("grin", "😁"), ("joy", "😂"), ("laughing", "😆"), ("wink", "😉"), ("blush", "😊"),
+        ("heart_eyes", "😍"), ("kiss", "😘"), ("thinking", "🤔"), ("neutral", "😐"), ("sweat_smile", "😅"),
+        ("cry", "😢"), ("sob", "😭"), ("angry", "😠"), ("rage", "😡"), ("scream", "😱"), ("sunglasses", "😎"),
+        ("upside_down", "🙃"), ("eyes", "👀"), ("wave", "👋"), ("clap", "👏"), ("pray", "🙏"), ("muscle", "💪"),
+        ("thumbsup", "👍"), ("+1", "👍"), ("thumbsdown", "👎"), ("-1", "👎"), ("ok_hand", "👌"), ("point_right", "👉"),
+        ("raised_hands", "🙌"), ("heart", "❤️"), ("broken_heart", "💔"), ("sparkles", "✨"), ("star", "⭐"),
+        ("fire", "🔥"), ("tada", "🎉"), ("party", "🥳"), ("rocket", "🚀"), ("100", "💯"), ("check", "✅"),
+        ("white_check_mark", "✅"), ("x", "❌"), ("warning", "⚠️"), ("question", "❓"), ("exclamation", "❗"),
+        ("bulb", "💡"), ("idea", "💡"), ("memo", "📝"), ("pencil", "✏️"), ("book", "📖"), ("bookmark", "🔖"),
+        ("pin", "📌"), ("calendar", "📅"), ("clock", "🕒"), ("hourglass", "⏳"), ("bell", "🔔"), ("lock", "🔒"),
+        ("key", "🔑"), ("link", "🔗"), ("email", "📧"), ("phone", "📱"), ("computer", "💻"), ("bug", "🐛"),
+        ("gear", "⚙️"), ("hammer", "🔨"), ("wrench", "🔧"), ("chart", "📈"), ("money", "💰"), ("gift", "🎁"),
+        ("trophy", "🏆"), ("medal", "🏅"), ("coffee", "☕"), ("beer", "🍺"), ("wine", "🍷"), ("pizza", "🍕"),
+        ("cake", "🍰"), ("apple", "🍎"), ("sun", "☀️"), ("moon", "🌙"), ("cloud", "☁️"), ("rain", "🌧️"),
+        ("snow", "❄️"), ("zap", "⚡"), ("rainbow", "🌈"), ("tree", "🌳"), ("flower", "🌸"), ("dog", "🐶"),
+        ("cat", "🐱"), ("unicorn", "🦄"), ("house", "🏠"), ("car", "🚗"), ("airplane", "✈️"), ("plane", "✈️"),
+        ("globe", "🌍"), ("music", "🎵"), ("camera", "📷"), ("art", "🎨"), ("brain", "🧠"), ("skull", "💀"),
+        ("ghost", "👻"), ("poop", "💩"), ("shrug", "🤷"), ("facepalm", "🤦"), ("see_no_evil", "🙈"),
+        ("arrow_right", "➡️"), ("arrow_left", "⬅️"), ("arrow_up", "⬆️"), ("arrow_down", "⬇️"),
+        ("red_circle", "🔴"), ("green_circle", "🟢"), ("yellow_circle", "🟡"), ("blue_circle", "🔵"),
+    ]
+
+    static let all: [Entry] = {
+        var out = aliases.map { Entry(char: $0.1, name: $0.0, words: $0.0.split(separator: "_").map(String.init)) }
+        var seen = Set(aliases.map(\.0))
+        let ranges: [ClosedRange<UInt32>] = [0x2190...0x2BFF, 0x1F000...0x1FAFF]
+        for r in ranges {
+            for v in r {
+                guard let sc = Unicode.Scalar(v), sc.properties.isEmoji, sc.properties.isEmojiPresentation
+                        || (0x2190...0x2BFF).contains(v), let n = sc.properties.name else { continue }
+                let name = n.lowercased().replacingOccurrences(of: " ", with: "_").replacingOccurrences(of: "-", with: "_")
+                guard !seen.contains(name) else { continue }
+                seen.insert(name)
+                let ch = sc.properties.isEmojiPresentation ? String(sc) : String(sc) + "\u{FE0F}"
+                out.append(Entry(char: ch, name: name, words: name.split(separator: "_").map(String.init)))
+            }
+        }
+        return out
+    }()
+
+    /// Best matches for what was typed after ":" (short names first, then names that start with it, then any word).
+    static func search(_ q: String, limit: Int = 8) -> [Entry] {
+        let q = q.lowercased().replacingOccurrences(of: " ", with: "_")
+        guard !q.isEmpty else { return [] }
+        var exact: [Entry] = [], starts: [Entry] = [], word: [Entry] = []
+        for e in all {
+            if e.name == q { exact.append(e) }
+            else if e.name.hasPrefix(q) { starts.append(e) }
+            else if e.words.contains(where: { $0.hasPrefix(q) }) { word.append(e) }
+        }
+        starts.sort { $0.name.count < $1.name.count }
+        word.sort { $0.name.count < $1.name.count }
+        var out: [Entry] = [], chars = Set<String>()
+        for e in exact + starts + word where !chars.contains(e.char) {
+            chars.insert(e.char); out.append(e)
+            if out.count == limit { break }
+        }
+        return out
+    }
+
+    static func exact(_ q: String) -> Entry? { all.first { $0.name == q.lowercased() } }
+}
+
 // MARK: - Slash menu ( / commands)
 
 struct SlashCommand {
@@ -355,6 +427,7 @@ final class Editor: NSObject, NSTextViewDelegate {
     private let blockMarker = rx("^(?:#{1,6} |[-*+] \\[[ xX]\\] |[-*+] |\\d+[.)] |> )")
 
     private var slashStart: Int?
+    private var trigger: unichar = 47          // "/" for commands, ":" for emoji
     private var menuWindow: NSWindow?
     private let menuView = SlashMenuView()
 
@@ -377,6 +450,9 @@ final class Editor: NSObject, NSTextViewDelegate {
             SlashCommand(title: "Strikethrough", hint: "~~", keys: ["strike", "s"], apply: insert("~~~~", back: 2)),
             SlashCommand(title: "Inline code", hint: "`", keys: ["inline", "code"], apply: insert("``", back: 1)),
             SlashCommand(title: "Link", hint: "[]()", keys: ["link", "url"], apply: insert("[]()", back: 3)),
+            SlashCommand(title: "Emoji", hint: ":", keys: ["emoji", "emoticon", "smiley"], apply: { [unowned self] tv, r in
+                self.insert("")(tv, r)
+                NSApp.orderFrontCharacterPalette(nil) }),
             SlashCommand(title: "Date", hint: "today", keys: ["date", "today"], apply: { [unowned self] tv, r in
                 self.insert(stamp(.medium, .none))(tv, r) }),
             SlashCommand(title: "Time", hint: "now", keys: ["time", "now"], apply: { [unowned self] tv, r in
@@ -419,14 +495,25 @@ final class Editor: NSObject, NSTextViewDelegate {
         let sel = tv.selectedRange()
         let caret = sel.location
         if let start = slashStart {
-            guard start < s.length, s.character(at: start) == 47, caret > start, sel.length == 0 else { hideMenu(); return }
+            guard start < s.length, s.character(at: start) == trigger, caret > start, sel.length == 0 else { hideMenu(); return }
             let q = s.substring(with: NSRange(location: start + 1, length: caret - start - 1))
-            if q.contains(where: \.isWhitespace) || q.count > 24 { hideMenu(); return }
+            if q.contains(where: \.isWhitespace) || q.count > 32 { hideMenu(); return }
+            if trigger == 58, q.hasSuffix(":") {             // ":name:" typed in full -> swap it for the emoji
+                let name = String(q.dropLast())
+                if let e = Emoji.exact(name) {
+                    hideMenu()
+                    replace(tv, NSRange(location: start, length: caret - start), with: e.char,
+                            caret: start + e.char.utf16.count)
+                } else { hideMenu() }
+                return
+            }
             showMenu(q, tv)
-        } else if sel.length == 0, caret > 0, caret <= s.length, s.character(at: caret - 1) == 47 {
+        } else if sel.length == 0, caret > 0, caret <= s.length,
+                  s.character(at: caret - 1) == 47 || s.character(at: caret - 1) == 58 {
             let before: unichar = caret >= 2 ? s.character(at: caret - 2) : 32
             if before == 32 || before == 10 || before == 9 {
                 slashStart = caret - 1
+                trigger = s.character(at: caret - 1)
                 showMenu("", tv)
             }
         }
@@ -435,8 +522,17 @@ final class Editor: NSObject, NSTextViewDelegate {
     private func showMenu(_ query: String, _ tv: NSTextView) {
         guard let start = slashStart else { return }
         let q = query.lowercased()
-        let found = q.isEmpty ? commands : commands.filter {
-            $0.title.lowercased().contains(q) || $0.keys.contains { $0.hasPrefix(q) }
+        let found: [SlashCommand]
+        if trigger == 58 {                               // emoji: needs at least one letter after ":"
+            found = Emoji.search(q).map { e in
+                let label = e.name.replacingOccurrences(of: "_", with: " ")
+                return SlashCommand(title: e.char + "   " + (label.count > 24 ? String(label.prefix(23)) + "…" : label),
+                                    hint: "", keys: [], apply: insert(e.char))
+            }
+        } else {
+            found = q.isEmpty ? commands : commands.filter {
+                $0.title.lowercased().contains(q) || $0.keys.contains { $0.hasPrefix(q) }
+            }
         }
         menuView.items = Array(found.prefix(10))
         guard !found.isEmpty else { menuWindow?.orderOut(nil); return }   // keep listening, just hide
@@ -1121,6 +1217,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPa
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
             .separator(),
             find,
+            .separator(),
+            item("Emoji & Symbols", #selector(NSApplication.orderFrontCharacterPalette(_:)), " ", [.control, .command]),
         ])
         sub("Format", [
             item("Toggle Checkbox", #selector(toggleCheckbox(_:)), "\r", target: self),

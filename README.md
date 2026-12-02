@@ -22,6 +22,7 @@ No sidebar, no toolbar, no title bar clutter. Just text. The markdown styles its
 - **Live markdown, hidden symbols.** Type `# ` and the line becomes a heading, then the `#` disappears. Same for `##`, `>`, `-`, `- [ ]`. `**bold**`, `*italic*`, `` `code` `` and `[links](…)` show their markers only while the cursor is on them.
 - **Real checkboxes.** `- [ ]` turns into a box you can click (or press ⌘↩). Lists continue on Enter, and Tab / ⇧Tab indents them.
 - **`/` commands.** Type `/` for a Notion-style menu: headings, to-dos, lists, quote, code block, divider, date, time and more. Keep typing to filter it.
+- **Emoji.** Type `:` and a few letters (`:ta` → 🎉 tada, 🌮 taco…) to pick from every emoji, or type the full `:rocket:` and it turns into 🚀. Slack/GitHub names like `:thumbsup:` and `:tada:` work too. ⌃⌘Space opens the system picker.
 - **Swipe between notes.** Two-finger swipe on the trackpad or Magic Mouse. The gesture starts the transition right away, and quick swipes in a row work.
 - **Infinite notebook.** Moving past the last note gives you a fresh empty one.
 - **Plain files.** Notes live in `~/Library/Application Support/SimpleNotes/` as `.md` files. Back them up, sync them, grep them. Set `SIMPLENOTES_DIR` to use another folder.
@@ -42,11 +43,12 @@ No sidebar, no toolbar, no title bar clutter. Just text. The markdown styles its
 | ⇧⌘⌫ | Move note to Trash |
 | ⇧⌘O | Show notes in Finder |
 | ⌘F | Find |
+| ⌃⌘Space | Emoji & Symbols |
 | ⌃⌥Space | Show SimpleNotes from anywhere |
 
 ## `/` commands
 
-`Heading 1–3` · `To-do` · `Bullet list` · `Numbered list` · `Quote` · `Code block` · `Divider` · `Bold` · `Italic` · `Strikethrough` · `Inline code` · `Link` · `Date` · `Time`
+`Heading 1–3` · `To-do` · `Bullet list` · `Numbered list` · `Quote` · `Code block` · `Divider` · `Bold` · `Italic` · `Strikethrough` · `Inline code` · `Link` · `Emoji` · `Date` · `Time`
 
 ## 🛠 Build
 
