@@ -706,6 +706,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPa
     var pendingSave: DispatchWorkItem?
     var hotKeyRef: EventHotKeyRef?
     var keyboardBusy = false
+    var notice: NSVisualEffectView!
+    var noticeLabel: NSTextField!
+    var noticeHide: DispatchWorkItem?
+
+    func showNotice(_ text: String) {
+        noticeLabel.stringValue = text
+        noticeLabel.sizeToFit()
+        let w = noticeLabel.frame.width + 28, h: CGFloat = 26
+        let b = window.contentView!.bounds
+        notice.frame = NSRect(x: (b.width - w) / 2, y: 18, width: w, height: h).integral
+        noticeLabel.frame.origin = NSPoint(x: 14, y: (h - noticeLabel.frame.height) / 2)
+        notice.autoresizingMask = [.minXMargin, .maxXMargin, .maxYMargin]
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.12; notice.animator().alphaValue = 1 }
+        noticeHide?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.4; self.notice.animator().alphaValue = 0 }
+        }
+        noticeHide = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: item)
+    }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let saved = defaults.double(forKey: "fontSize")
@@ -778,6 +799,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPa
         counter.autoresizingMask = [.minXMargin, .maxYMargin]
         content.addSubview(counter)
 
+        // small pill at the bottom that says what just happened (e.g. "New note")
+        notice = NSVisualEffectView()
+        notice.material = .hudWindow
+        notice.blendingMode = .withinWindow
+        notice.state = .active
+        notice.wantsLayer = true
+        notice.layer?.cornerRadius = 13
+        notice.alphaValue = 0
+        noticeLabel = NSTextField(labelWithString: "")
+        noticeLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        noticeLabel.textColor = .secondaryLabelColor
+        notice.addSubview(noticeLabel)
+        content.addSubview(notice)
+
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -828,7 +863,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPa
             target = url
         } else {                                            // swiped onto the "new note" page
             if let old, isEmpty(old), store.files.count > 0 { target = old }
-            else { let i = store.create(); target = store.files[i]; changed = true }   // create first, then read the list
+            else { let i = store.create(); target = store.files[i]; changed = true; showNotice("New note") }   // create first, then read the list
         }
         if let old, old != target, isEmpty(old), store.files.count > 1 {   // drop empty notes you leave
             store.remove(old, toTrash: false)
@@ -894,7 +929,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPa
 
     func go(_ d: Int) {
         let t = pager.selectedIndex + d
-        guard pager.arrangedObjects.indices.contains(t), !(d > 0 && t == pager.arrangedObjects.count - 1 && currentIsEmpty) else {
+        if d > 0 && t == pager.arrangedObjects.count - 1 && currentIsEmpty {
+            showNotice("This is the last note — start typing"); return
+        }
+        guard pager.arrangedObjects.indices.contains(t) else {
+            if d < 0 { showNotice("This is the first note") }
             NSSound.beep(); return
         }
         saveNow()
