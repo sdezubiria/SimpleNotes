@@ -1,5 +1,6 @@
 import Cocoa
 import Carbon
+import UniformTypeIdentifiers
 
 // MARK: - Storage (plain .md files, one per note)
 
@@ -15,6 +16,7 @@ final class Store {
                 .appendingPathComponent("SimpleNotes", isDirectory: true)
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NoteImages.dir = dir
         reload()
     }
 
@@ -44,6 +46,212 @@ final class Store {
     }
 }
 
+// MARK: - Images (pasted screenshots are plain files in <notes>/images/, referenced as ![](images/…))
+
+extension NSPasteboard.PasteboardType {
+    /// The markdown of a copied selection, so pasting it back into SimpleNotes keeps image references as they are.
+    static let simpleNotes = NSPasteboard.PasteboardType("local.simplenotes.markdown")
+}
+
+enum NoteImages {
+    nonisolated(unsafe) static var dir = URL(fileURLWithPath: NSTemporaryDirectory())   // the notes folder (set by Store)
+    static var folder: URL { dir.appendingPathComponent("images", isDirectory: true) }
+    /// ![alt](path) anywhere in a line
+    static let ref = rx("!\\[([^\\]\\n]*)\\]\\(([^)\\n]+)\\)")
+    /// a line holding nothing but an image: drawn as the picture, edited as one block
+    private static let line = rx("^[ \\t]*!\\[[^\\]\\n]*\\]\\(([^)\\n]+)\\)[ \\t]*$")
+    nonisolated(unsafe) private static var cache: [String: NSImage] = [:]
+
+    /// A local image file for a markdown path (relative to the notes folder, absolute, ~ or file://).
+    static func resolve(_ path: String) -> URL? {
+        var p = path.trimmingCharacters(in: .whitespaces)
+        if p.hasPrefix("<"), p.hasSuffix(">") { p = String(p.dropFirst().dropLast()) }
+        let url: URL
+        if p.hasPrefix("file://") {
+            guard let u = URL(string: p) else { return nil }
+            url = u
+        } else {
+            let d = p.removingPercentEncoding ?? p
+            if d.contains("://") { return nil }                       // remote images aren't fetched
+            url = d.hasPrefix("/") || d.hasPrefix("~") ? URL(fileURLWithPath: (d as NSString).expandingTildeInPath)
+                                                       : dir.appendingPathComponent(d)
+        }
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    static func image(_ url: URL) -> NSImage? {
+        if let i = cache[url.path] { return i }
+        guard let i = NSImage(contentsOf: url), i.size.width > 0, i.size.height > 0 else { return nil }
+        cache[url.path] = i
+        return i
+    }
+
+    /// The picture for a line that is only an image reference.
+    static func lineImage(_ text: String) -> (url: URL, image: NSImage)? {
+        guard text.contains("!["),
+              let m = line.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)),
+              let url = resolve((text as NSString).substring(with: m.range(at: 1))), let img = image(url) else { return nil }
+        return (url, img)
+    }
+
+    /// On-screen size: never wider than the text, never taller than 480pt.
+    static func displaySize(_ img: NSImage, width: CGFloat) -> NSSize {
+        let s = img.size
+        let k = min(1, max(40, width) / s.width, 480 / s.height)
+        return NSSize(width: round(s.width * k), height: round(s.height * k))
+    }
+
+    /// Range (without the newline) of the image line around `loc`, if that line shows a picture.
+    static func block(in s: NSString, at loc: Int) -> NSRange? {
+        guard loc >= 0, loc <= s.length, s.length > 0 else { return nil }
+        var lr = s.lineRange(for: NSRange(location: loc, length: 0))
+        if lr.length > 0, s.character(at: lr.upperBound - 1) == 10 { lr.length -= 1 }
+        guard lr.length > 4, lineImage(s.substring(with: lr)) != nil else { return nil }
+        var fenced = false
+        s.enumerateSubstrings(in: NSRange(location: 0, length: lr.location), options: .byLines) { l, _, _, _ in
+            if l?.trimmingCharacters(in: .whitespaces).hasPrefix("```") == true { fenced.toggle() }
+        }
+        return fenced ? nil : lr
+    }
+
+    // MARK: paste / drop in
+
+    /// Takes the pictures on a pasteboard (screenshots, copied images, image files) into images/.
+    /// Returns one markdown line per picture, or nothing when the pasteboard is really text.
+    static func importImages(from pb: NSPasteboard) -> [String] {
+        let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true,
+                                                          .urlReadingContentsConformToTypes: [UTType.image.identifier]]
+        if let files = pb.readObjects(forClasses: [NSURL.self], options: opts) as? [URL], !files.isEmpty {
+            return files.compactMap { src in
+                let ext = src.pathExtension.lowercased()
+                let alt = src.deletingPathExtension().lastPathComponent
+                if ["png", "jpg", "jpeg", "gif", "webp"].contains(ext) {
+                    let dst = newFile(ext == "jpeg" ? "jpg" : ext)
+                    return (try? FileManager.default.copyItem(at: src, to: dst)) != nil ? markdown(dst, alt: alt) : nil
+                }
+                guard let data = try? Data(contentsOf: src), let png = pngFrom(data) else { return nil }   // HEIC, TIFF…
+                return save(png, alt: alt)
+            }
+        }
+        // copied text that comes with a picture (a table from Numbers, say) stays text; a lone URL doesn't count
+        let text = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard text.isEmpty || (text.contains("://") && !text.contains(where: \.isWhitespace)) else { return [] }
+        var png = pb.data(forType: .png)
+        if png == nil, NSImage.canInit(with: pb), let tiff = NSImage(pasteboard: pb)?.tiffRepresentation { png = pngFrom(tiff) }
+        guard let png, let md = save(png, alt: "Screenshot") else { return [] }
+        return [md]
+    }
+
+    private static func pngFrom(_ data: Data) -> Data? {
+        NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:])
+    }
+
+    private static func save(_ png: Data, alt: String) -> String? {
+        let dst = newFile("png")
+        return (try? png.write(to: dst)) != nil ? markdown(dst, alt: alt) : nil
+    }
+
+    private static func newFile(_ ext: String) -> URL {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd-HHmmss-SSS"
+        let stamp = f.string(from: Date())
+        var url = folder.appendingPathComponent("\(stamp).\(ext)")
+        var n = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = folder.appendingPathComponent("\(stamp)-\(n).\(ext)"); n += 1
+        }
+        return url
+    }
+
+    private static func markdown(_ url: URL, alt: String) -> String {
+        let clean = alt.replacingOccurrences(of: "[\\[\\]\\n]", with: " ", options: .regularExpression)
+        return "![\(clean)](images/\(url.lastPathComponent))"
+    }
+
+    // MARK: copy out
+
+    /// Local pictures referenced in some markdown, in order.
+    static func urls(in md: String) -> [URL] {
+        var seen = Set<String>(), out: [URL] = []
+        for m in ref.matches(in: md, range: NSRange(location: 0, length: (md as NSString).length)) {
+            if let u = resolve((md as NSString).substring(with: m.range(at: 2))), image(u) != nil,
+               seen.insert(u.path).inserted { out.append(u) }
+        }
+        return out
+    }
+
+    /// The text other apps get: the markdown without its local image references.
+    static func plainText(_ md: String) -> String {
+        var out: [String] = []
+        var afterImage = false
+        for l in md.components(separatedBy: "\n") {
+            let ns = l as NSString
+            var kept = ns
+            var hadImage = false
+            for m in ref.matches(in: l, range: NSRange(location: 0, length: ns.length)).reversed()
+                where resolve(ns.substring(with: m.range(at: 2))) != nil {
+                kept = kept.replacingCharacters(in: m.range, with: "") as NSString
+                hadImage = true
+            }
+            let blank = kept.trimmingCharacters(in: .whitespaces).isEmpty
+            if hadImage && blank { afterImage = true; continue }
+            // don't leave a double gap where a picture was
+            if afterImage, blank, out.last.map({ $0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? true { continue }
+            afterImage = false
+            out.append(kept as String)
+        }
+        return out.joined(separator: "\n").trimmingCharacters(in: .newlines)
+    }
+
+    /// Puts a selection that holds pictures on the clipboard so other apps get the pictures too:
+    /// a lone picture as image data (like a screenshot), otherwise the picture files (like a Finder copy).
+    /// Chat apps such as Claude keep only the files when a paste has both, so the text also goes along
+    /// as a .md file, first in line; apps that read plain text still get it as text.
+    static func copy(_ md: String, images: [URL], to pb: NSPasteboard) -> Bool {
+        let text = plainText(md)
+        let first = NSPasteboardItem()
+        first.setString(md, forType: .simpleNotes)
+        var items = [first]
+        if text.isEmpty, images.count == 1, let data = try? Data(contentsOf: images[0]),
+           let png = images[0].pathExtension.lowercased() == "png" ? data : pngFrom(data) {
+            first.setData(png, forType: .png)
+        } else {
+            var files = images
+            if !text.isEmpty {
+                first.setString(text, forType: .string)
+                if let note = textFile(text) { files.insert(note, at: 0) }
+            }
+            for (i, u) in files.enumerated() {
+                let item = i == 0 ? first : NSPasteboardItem()
+                item.setString(u.absoluteString, forType: .fileURL)
+                if i > 0 { items.append(item) }
+            }
+        }
+        pb.clearContents()
+        return pb.writeObjects(items)
+    }
+
+    /// The copied text as a file named after its first line, in a cache folder that each copy replaces.
+    private static func textFile(_ text: String) -> URL? {
+        let fm = FileManager.default
+        let clip = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SimpleNotes/Clipboard", isDirectory: true)
+        try? fm.removeItem(at: clip)
+        guard (try? fm.createDirectory(at: clip, withIntermediateDirectories: true)) != nil else { return nil }
+        let firstLine = text.split(separator: "\n").first.map(String.init) ?? ""
+        var name = firstLine
+            .replacingOccurrences(of: "^\\s*(?:#{1,6}\\s+|>\\s*|[-*+]\\s+(?:\\[[ xX]\\]\\s+)?|\\d+[.)]\\s+)", with: "",
+                                  options: .regularExpression)
+            .replacingOccurrences(of: "[/:\\\\*?\"<>|`]", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        if name.count > 40 { name = String(name.prefix(40)).trimmingCharacters(in: .whitespaces) }
+        let url = clip.appendingPathComponent((name.isEmpty ? "Note" : name) + ".md")
+        return (try? text.write(to: url, atomically: true, encoding: .utf8)) != nil ? url : nil
+    }
+}
+
 // MARK: - Live markdown styling
 
 private func rx(_ p: String) -> NSRegularExpression {
@@ -52,6 +260,8 @@ private func rx(_ p: String) -> NSRegularExpression {
 
 final class Highlighter: NSObject, NSTextStorageDelegate {
     var size: CGFloat = 15
+    /// Width available to pictures (the text column), kept up to date by NotePage.
+    var imageWidth: CGFloat = 500
     /// Caret position: inline markers (**, `, links) stay visible only while the caret touches them.
     var caret = -1
     private let hiddenAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 0.01),
@@ -115,6 +325,17 @@ final class Highlighter: NSObject, NSTextStorageDelegate {
 
         func hide(_ r: NSRange) { if r.length > 0 { ts.addAttributes(hiddenAttrs, range: abs(r)) } }
         func touching(_ r: NSRange) -> Bool { caret >= base + r.location && caret <= base + r.upperBound }
+
+        // An image line: the markdown is hidden and the line is made as tall as the picture NoteTextView draws in it.
+        if let (_, img) = NoteImages.lineImage(line as String) {
+            let p = NSMutableParagraphStyle()
+            p.lineSpacing = size * 0.35
+            p.minimumLineHeight = NoteImages.displaySize(img, width: imageWidth).height + NoteTextView.imagePad * 2
+            p.maximumLineHeight = p.minimumLineHeight
+            ts.addAttributes(hiddenAttrs, range: abs(lr))
+            ts.addAttribute(.paragraphStyle, value: p, range: abs(lr))
+            return
+        }
 
         // Block markers are always hidden (Notion-style); NoteTextView draws bullets, bars and rules.
         if first(hr) != nil {
@@ -201,9 +422,110 @@ final class Highlighter: NSObject, NSTextStorageDelegate {
 // MARK: - Text view that draws checkboxes for "- [ ]" / "- [x]"
 
 final class NoteTextView: NSTextView {
+    static let imagePad: CGFloat = 6
     var fontSize: CGFloat = 15 { didSet { needsDisplay = true } }
     private let task = rx("^\\s*[-*+] \\[([ xX])\\]")
     private var boxes: [(rect: NSRect, mark: Int)] = []
+    private var pictures: [(rect: NSRect, url: URL)] = []
+    var onWidthChange: (() -> Void)?
+    private var lastWidth: CGFloat = 0
+
+    /// Width a picture may use: the text column.
+    var imageWidth: CGFloat {
+        let pad = textContainer?.lineFragmentPadding ?? 5
+        return frame.width - textContainerInset.width * 2 - pad * 2
+    }
+
+    override func setFrameSize(_ s: NSSize) {
+        super.setFrameSize(s)
+        if abs(s.width - lastWidth) > 0.5 { lastWidth = s.width; onWidthChange?() }
+    }
+
+    // selecting a picture tints it, so redraw it when the selection moves
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        if !pictures.isEmpty { needsDisplay = true }
+    }
+
+    // MARK: pictures in and out
+
+    override func paste(_ sender: Any?) {
+        if pasteSpecial(NSPasteboard.general, into: rangeForUserTextChange) { return }
+        super.paste(sender)
+    }
+
+    /// Pastes markdown copied from SimpleNotes as is, and pictures as image lines. False: let NSTextView paste text.
+    private func pasteSpecial(_ pb: NSPasteboard, into range: NSRange) -> Bool {
+        guard range.location != NSNotFound else { return false }
+        if let md = pb.string(forType: .simpleNotes) {
+            let lines = md.components(separatedBy: "\n")
+            insertBlock(md, at: range, imageFirst: NoteImages.lineImage(lines.first ?? "") != nil,
+                        imageLast: NoteImages.lineImage(lines.last ?? "") != nil)
+            return true
+        }
+        let images = NoteImages.importImages(from: pb)
+        guard !images.isEmpty else { return false }
+        insertBlock(images.joined(separator: "\n"), at: range, imageFirst: true, imageLast: true)
+        return true
+    }
+
+    /// Inserts text, keeping image lines on lines of their own; a picture ends with the caret on a fresh line below it.
+    private func insertBlock(_ md: String, at range: NSRange, imageFirst: Bool, imageLast: Bool) {
+        let s = string as NSString
+        var text = md
+        if imageFirst, range.location > 0, s.character(at: range.location - 1) != 10 { text = "\n" + text }
+        if imageLast { text += "\n" }
+        insertText(text, replacementRange: range)
+    }
+
+    override func writeSelection(to pb: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+        let s = string as NSString
+        let md = selectedRanges.map { s.substring(with: $0.rangeValue) }.joined(separator: "\n")
+        let images = NoteImages.urls(in: md)
+        if images.isEmpty { return super.writeSelection(to: pb, types: types) }
+        return NoteImages.copy(md, images: images, to: pb)
+    }
+
+    // drags inside the note carry the markdown, so moving text keeps its pictures;
+    // the image types keep Paste enabled when the clipboard holds only a screenshot
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        [.simpleNotes] + super.readablePasteboardTypes + [.fileURL, .png, .tiff]
+    }
+
+    override func preferredPasteboardType(from available: [NSPasteboard.PasteboardType],
+                                          restrictedToTypesFrom allowed: [NSPasteboard.PasteboardType]?) -> NSPasteboard.PasteboardType? {
+        if available.contains(.simpleNotes) { return .simpleNotes }
+        return super.preferredPasteboardType(from: available, restrictedToTypesFrom: allowed)
+    }
+
+    override func readSelection(from pb: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        if type == .simpleNotes, let md = pb.string(forType: type) {
+            insertText(md, replacementRange: rangeForUserTextChange)
+            return true
+        }
+        if [.fileURL, .png, .tiff].contains(type), pasteSpecial(pb, into: rangeForUserTextChange) { return true }
+        return super.readSelection(from: pb, type: type)
+    }
+
+    override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+        super.acceptableDragTypes + [.simpleNotes, .fileURL, .png, .tiff]
+    }
+
+    override func dragOperation(for info: NSDraggingInfo, type: NSPasteboard.PasteboardType) -> NSDragOperation {
+        if [.fileURL, .png, .tiff].contains(type), (info.draggingSource as AnyObject?) !== self { return .copy }
+        return super.dragOperation(for: info, type: type)
+    }
+
+    override func performDragOperation(_ info: NSDraggingInfo) -> Bool {
+        if (info.draggingSource as AnyObject?) !== self {
+            let at = characterIndexForInsertion(at: convert(info.draggingLocation, from: nil))
+            if pasteSpecial(info.draggingPasteboard, into: NSRange(location: at, length: 0)) {
+                window?.makeFirstResponder(self)
+                return true
+            }
+        }
+        return super.performDragOperation(info)
+    }
 
     override func draw(_ dirty: NSRect) {
         super.draw(dirty)
@@ -217,6 +539,7 @@ final class NoteTextView: NSTextView {
     /// Draws what replaces the hidden markdown: checkboxes, bullet dots, quote bars, divider rules.
     private func drawBoxes() {
         boxes.removeAll()
+        pictures.removeAll()
         guard let lm = layoutManager, let tc = textContainer else { return }
         let s = string as NSString
         let origin = textContainerOrigin
@@ -231,6 +554,17 @@ final class NoteTextView: NSTextView {
             guard !inFence, r.length > 0 else { return }
             let glyphs = lm.glyphRange(forCharacterRange: r, actualCharacterRange: nil)
             guard glyphs.length > 0 else { return }
+
+            if let (url, img) = NoteImages.lineImage(line) {
+                let frag = lm.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+                let size = NoteImages.displaySize(img, width: self.imageWidth)
+                let rect = NSRect(x: origin.x + frag.minX + tc.lineFragmentPadding, y: origin.y + frag.minY + Self.imagePad,
+                                  width: size.width, height: size.height)
+                let selected = self.selectedRanges.contains { NSIntersectionRange($0.rangeValue, r).length > 0 }
+                self.drawPicture(img, in: rect, selected: selected)
+                self.pictures.append((rect, url))
+                return
+            }
             let indent = line.prefix { $0 == " " || $0 == "\t" }.utf16.count
             let firstGlyph = lm.glyphIndexForCharacter(at: r.location + indent)
             let start = lm.boundingRect(forGlyphRange: NSRange(location: firstGlyph, length: 1), in: tc)
@@ -256,6 +590,26 @@ final class NoteTextView: NSTextView {
                 NSColor.separatorColor.setFill()
                 NSRect(x: origin.x + 5, y: round(midY), width: tc.size.width - 10, height: 1).fill()
             }
+        }
+    }
+
+    private func drawPicture(_ img: NSImage, in r: NSRect, selected: Bool) {
+        let shape = NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6)
+        NSGraphicsContext.saveGraphicsState()
+        shape.addClip()
+        img.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
+                 hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)])
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.separatorColor.setStroke()
+        shape.lineWidth = 1
+        shape.stroke()
+        if selected {
+            NSColor.controlAccentColor.withAlphaComponent(0.15).setFill()
+            shape.fill()
+            let ring = NSBezierPath(roundedRect: r.insetBy(dx: -2, dy: -2), xRadius: 8, yRadius: 8)
+            ring.lineWidth = 3
+            NSColor.controlAccentColor.setStroke()
+            ring.stroke()
         }
     }
 
@@ -287,12 +641,17 @@ final class NoteTextView: NSTextView {
             }
             return
         }
+        if e.clickCount == 2, let pic = pictures.first(where: { $0.rect.contains(p) }) {   // double-click opens the picture
+            NSWorkspace.shared.open(pic.url)
+            return
+        }
         super.mouseDown(with: e)
     }
 
     override func mouseMoved(with e: NSEvent) {
         let p = convert(e.locationInWindow, from: nil)
         if boxes.contains(where: { $0.rect.insetBy(dx: -4, dy: -4).contains(p) }) { NSCursor.pointingHand.set() }
+        else if pictures.contains(where: { $0.rect.contains(p) }) { NSCursor.arrow.set() }
         else { super.mouseMoved(with: e) }
     }
 }
@@ -613,6 +972,7 @@ final class Editor: NSObject, NSTextViewDelegate {
             default: break
             }
         }
+        if imageCommand(tv, sel) { return true }
         switch sel {
         case #selector(NSResponder.insertNewline(_:)): return continueList(tv)
         case #selector(NSResponder.deleteBackward(_:)): return deleteMarker(tv)
@@ -636,12 +996,64 @@ final class Editor: NSObject, NSTextViewDelegate {
         if let c = caret { tv.setSelectedRange(NSRange(location: c, length: 0)) }
     }
 
+    /// Keys on a selected picture, and Delete next to one, treat the picture as a single block.
+    private func imageCommand(_ tv: NSTextView, _ sel: Selector) -> Bool {
+        let s = tv.string as NSString
+        let cur = tv.selectedRange()
+        if cur.length == 0 {
+            // Delete at the edge of a line next to a picture selects the picture instead of gluing text onto it
+            let (lr, line) = currentLine(tv)
+            guard line.length > 0 else { return false }       // an empty line just goes away
+            if sel == #selector(NSResponder.deleteBackward(_:)), cur.location == lr.location, lr.location > 0,
+               let b = NoteImages.block(in: s, at: lr.location - 1) {
+                tv.setSelectedRange(b); return true
+            }
+            if sel == #selector(NSResponder.deleteForward(_:)), cur.location == lr.upperBound, lr.upperBound < s.length,
+               let b = NoteImages.block(in: s, at: lr.upperBound + 1) {
+                tv.setSelectedRange(b); return true
+            }
+            return false
+        }
+        guard let b = NoteImages.block(in: s, at: cur.location), b == cur else { return false }
+        switch sel {
+        case #selector(NSResponder.insertNewline(_:)):
+            replace(tv, NSRange(location: b.upperBound, length: 0), with: "\n", caret: b.upperBound + 1)
+        case #selector(NSResponder.deleteBackward(_:)), #selector(NSResponder.deleteForward(_:)):
+            var r = b                                          // remove the whole line, not just its text
+            if r.upperBound < s.length { r.length += 1 } else if r.location > 0 { r.location -= 1; r.length += 1 }
+            replace(tv, r, with: "", caret: r.location)
+        case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.moveBackward(_:)):
+            if b.location > 0 { tv.setSelectedRange(NSRange(location: b.location - 1, length: 0)) }
+        case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.moveRight(_:)), #selector(NSResponder.moveForward(_:)):
+            if b.upperBound < s.length { tv.setSelectedRange(NSRange(location: b.upperBound + 1, length: 0)) }
+            else { replace(tv, NSRange(location: b.upperBound, length: 0), with: "\n", caret: b.upperBound + 1) }
+        case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)):
+            break
+        default:
+            return false
+        }
+        tv.scrollRangeToVisible(tv.selectedRange())
+        return true
+    }
+
     // keep the caret out of the hidden "- [ ] " text behind a checkbox
     private let taskPrefix = rx("^(\\s*)(?:[-*+] \\[[ xX]\\] ?|[-*+] |#{1,6} +|> ?)")
     func textView(_ tv: NSTextView, willChangeSelectionFromCharacterRange old: NSRange,
                   toCharacterRange new: NSRange) -> NSRange {
         let s = tv.string as NSString
-        guard new.length == 0, new.location <= s.length else { return new }
+        // a picture is one block: the caret can't sit inside it (it selects it) and a selection takes it whole
+        if new.length == 0, let b = NoteImages.block(in: s, at: new.location) { return b }
+        if new.length > 0 {
+            var r = new
+            if let b = NoteImages.block(in: s, at: r.location), r.location > b.location, r.location < b.upperBound {
+                r = NSUnionRange(r, b)
+            }
+            if let b = NoteImages.block(in: s, at: r.upperBound), r.upperBound > b.location, r.upperBound < b.upperBound {
+                r = NSUnionRange(r, b)
+            }
+            return r
+        }
+        guard new.location <= s.length else { return new }
         let lr = s.lineRange(for: NSRange(location: new.location, length: 0))
         let line = s.substring(with: lr)
         guard let m = taskPrefix.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) else { return new }
@@ -761,6 +1173,14 @@ final class NotePage: NSViewController {
         tv.textContainerInset = NSSize(width: 28, height: 8)
         tv.insertionPointColor = .controlAccentColor
         tv.linkTextAttributes = [.cursor: NSCursor.pointingHand]
+        tv.updateDragTypeRegistration()
+        highlighter.imageWidth = tv.imageWidth
+        tv.onWidthChange = { [weak self] in       // pictures follow the window width
+            guard let self, let tv = self.textView, abs(tv.imageWidth - self.highlighter.imageWidth) > 0.5 else { return }
+            self.highlighter.imageWidth = tv.imageWidth
+            guard tv.string.contains("![") else { return }
+            DispatchQueue.main.async { if let ts = tv.textStorage { self.highlighter.restyle(ts) } }
+        }
         scroll.documentView = tv
         textView = tv
         view = scroll

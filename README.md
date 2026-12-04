@@ -25,6 +25,8 @@ No sidebar, no toolbar, no title bar clutter. Just text. The markdown styles its
 - **Emoji.** Type `:` and a few letters (`:ta` → 🎉 tada, 🌮 taco…) to pick from every emoji, or type the full `:rocket:` and it turns into 🚀. Slack/GitHub names like `:thumbsup:` and `:tada:` work too. ⌃⌘Space opens the system picker.
 - **Swipe between notes.** Two-finger swipe on the trackpad or Magic Mouse. The gesture starts the transition right away, and quick swipes in a row work.
 - **Infinite notebook.** Moving past the last note gives you a fresh empty one.
+- **Screenshots and images.** Paste a screenshot (⌘V) or drop an image file and it shows up in the note. It's saved as a file in `images/` next to your notes and written as `![Screenshot](images/….png)`, so the note stays plain markdown. Click a picture to select it, double-click to open it.
+- **Copy out with the pictures.** Copy text that has pictures in it and paste into Claude (or Slack, Mail…): the pictures come along as image files, and the text comes as a `.md` file too, because chat apps keep only the files when a paste has both. A single picture copies like a screenshot.
 - **Plain files.** Notes live in `~/Library/Application Support/SimpleNotes/` as `.md` files. Back them up, sync them, grep them. Set `SIMPLENOTES_DIR` to use another folder.
 - **Global hotkey.** ⌃⌥Space brings SimpleNotes forward from anywhere.
 - **Float on top** for keeping a note visible while you work.
